@@ -28,7 +28,7 @@ export async function GET(request: Request) {
 
   const { data: reservas, error } = await supabase
     .from("reservas")
-    .select("id, fecha, hora, horas_consumidas, estado")
+    .select("id, fecha, hora, horas_consumidas, estado, activo_id, horas_aplicadas")
     .in("estado", ["confirmada", "en_curso"])
     .gte("fecha", yesterdaySpain);
 
@@ -56,10 +56,43 @@ export async function GET(request: Request) {
   }
 
   if (toEnCurso.length > 0) {
-    await supabase.from("reservas").update({ estado: "en_curso"   }).in("id", toEnCurso);
+    await supabase.from("reservas").update({ estado: "en_curso" }).in("id", toEnCurso);
   }
   if (toCompletada.length > 0) {
     await supabase.from("reservas").update({ estado: "completada" }).in("id", toCompletada);
+
+    // Sumar horas de motor a cada activo — misma lógica que cambiarEstadoReserva().
+    // El flag horas_aplicadas garantiza idempotencia si el cron corre dos veces o el
+    // operario completa manualmente una reserva que el cron ya procesó.
+    const sinAplicar = (reservas ?? []).filter(
+      r => toCompletada.includes(r.id) && !r.horas_aplicadas && r.activo_id && r.horas_consumidas,
+    );
+
+    if (sinAplicar.length > 0) {
+      // Agrupar horas por activo (un activo puede tener varias reservas que completan a la vez)
+      const horasPorActivo = new Map<string, number>();
+      for (const r of sinAplicar) {
+        horasPorActivo.set(r.activo_id, (horasPorActivo.get(r.activo_id) ?? 0) + (r.horas_consumidas ?? 0));
+      }
+
+      // Leer contadores actuales y actualizar cada activo
+      const activoIds = [...horasPorActivo.keys()];
+      const { data: activos } = await supabase
+        .from("activos")
+        .select("id, horas_motor, horas_desde_servicio")
+        .in("id", activoIds);
+
+      await Promise.allSettled([
+        ...( activos ?? []).map(a =>
+          supabase.from("activos").update({
+            horas_motor:        (a.horas_motor        ?? 0) + (horasPorActivo.get(a.id) ?? 0),
+            horas_desde_servicio: (a.horas_desde_servicio ?? 0) + (horasPorActivo.get(a.id) ?? 0),
+          }).eq("id", a.id),
+        ),
+        // Marcar todas las reservas como horas ya aplicadas
+        supabase.from("reservas").update({ horas_aplicadas: true }).in("id", sinAplicar.map(r => r.id)),
+      ]);
+    }
   }
 
   // Auto-vencimiento: cualquier reserva pendiente (externa o Manual) cuyo horario ya pasó y
@@ -96,9 +129,10 @@ export async function GET(request: Request) {
 
   return NextResponse.json({
     ok: true,
-    en_curso:   toEnCurso.length,
-    completada: toCompletada.length,
-    caducadas:  caducadas.length,
-    timestamp:  now.toISOString(),
+    en_curso:        toEnCurso.length,
+    completada:      toCompletada.length,
+    caducadas:       caducadas.length,
+    horas_aplicadas: (reservas ?? []).filter(r => toCompletada.includes(r.id) && !r.horas_aplicadas).length,
+    timestamp:       now.toISOString(),
   });
 }

@@ -24,7 +24,7 @@ export async function cambiarEstadoReserva(id: number, estado: string) {
   if (perfilError || !perfil) throw new Error("Perfil no encontrado");
 
   const { data: reserva, error: reservaError } = await supabase
-    .from("reservas").select("sociedad_id, activo_id, horas_consumidas").eq("id", id).maybeSingle();
+    .from("reservas").select("sociedad_id, activo_id, horas_consumidas, horas_aplicadas").eq("id", id).maybeSingle();
   if (reservaError || !reserva) throw new Error("Reserva no encontrada");
 
   // Solo el master gestiona reservas; los inversores son de solo lectura.
@@ -43,15 +43,20 @@ export async function cambiarEstadoReserva(id: number, estado: string) {
     throw new Error(updateError.message);
   }
 
-  // Al completar, sumar horas al activo
-  if (estado === "completada" && reserva.activo_id && reserva.horas_consumidas) {
+  // Al completar, sumar horas al activo — idempotente: solo si no se han aplicado ya.
+  // El flag horas_aplicadas evita doble conteo si se llama cambiarEstadoReserva("completada")
+  // dos veces (completada → confirmada → completada), o si el cron ya las aplicó primero.
+  if (estado === "completada" && reserva.activo_id && reserva.horas_consumidas && !reserva.horas_aplicadas) {
     const { data: activo } = await supabase
       .from("activos").select("horas_motor, horas_desde_servicio").eq("id", reserva.activo_id).maybeSingle();
     if (activo) {
-      await supabase.from("activos").update({
-        horas_motor: (activo.horas_motor ?? 0) + reserva.horas_consumidas,
-        horas_desde_servicio: (activo.horas_desde_servicio ?? 0) + reserva.horas_consumidas,
-      }).eq("id", reserva.activo_id);
+      await Promise.all([
+        supabase.from("activos").update({
+          horas_motor: (activo.horas_motor ?? 0) + reserva.horas_consumidas,
+          horas_desde_servicio: (activo.horas_desde_servicio ?? 0) + reserva.horas_consumidas,
+        }).eq("id", reserva.activo_id),
+        supabase.from("reservas").update({ horas_aplicadas: true }).eq("id", id),
+      ]);
       revalidatePath("/flota");
     }
   }
@@ -69,12 +74,22 @@ export async function eliminarReserva(id: number) {
   if (perfilError || !perfil) throw new Error("Perfil no encontrado");
 
   const { data: reserva, error: reservaError } = await supabase
-    .from("reservas").select("sociedad_id").eq("id", id).maybeSingle();
+    .from("reservas").select("sociedad_id, estado").eq("id", id).maybeSingle();
   if (reservaError || !reserva) throw new Error("Reserva no encontrada");
 
   // Solo el master gestiona reservas; los inversores son de solo lectura.
   if (perfil.rol !== "master") {
     throw new Error("Solo el administrador puede gestionar reservas.");
+  }
+
+  // Proteger el histórico financiero: las reservas completadas representan ingresos reales
+  // que aparecen en reportes y en el panel de inversor. Un hard-delete las borraría
+  // sin rastro. Las en_curso tampoco se pueden borrar mientras están activas.
+  if (reserva.estado === "completada") {
+    throw new Error("No se puede eliminar una reserva completada: forma parte del histórico de ingresos. Si hay un error, contacta con el administrador.");
+  }
+  if (reserva.estado === "en_curso") {
+    throw new Error("No se puede eliminar una reserva en curso. Cancélala primero desde el menú de estados.");
   }
 
   const { error: delError } = await supabase.from("reservas").delete().eq("id", id);
