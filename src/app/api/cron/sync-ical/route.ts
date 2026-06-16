@@ -12,12 +12,17 @@ function toMadrid(date: Date): { fecha: string; hora: string } {
   return { fecha, hora };
 }
 
-function hrsToLabel(h: number): string {
+// La duración debe expresarse en el catálogo del tipo de activo, no en horas sueltas:
+//  · Barco → "Medio día" / "Día completo" (sus únicas tarifas). Si se guardara "4h", al
+//    confirmar se cobraría día completo por error (cualquier cosa ≠ "Medio día").
+//  · Moto  → franjas por horas (2h/4h/6h/8h).
+function hrsToLabel(h: number, tipo: string): string {
+  if (tipo === "barco") return h <= 5 ? "Medio día" : "Día completo";
   if (h <= 2) return "2h";
   if (h <= 4) return "4h";
   if (h <= 6) return "6h";
   if (h <= 8) return "8h";
-  return "Día completo";
+  return "8h";
 }
 
 const FEEDS: Array<{ envVar: string; mockFile: string; fuente: string }> = [
@@ -127,7 +132,7 @@ export async function GET(request: Request) {
         1,
         Math.round((endDate.getTime() - startDate.getTime()) / 3_600_000)
       );
-      const duracion = hrsToLabel(horas_consumidas);
+      const duracion = hrsToLabel(horas_consumidas, activo.tipo);
 
       const { error: insertError } = await supabase.from("reservas").insert({
         activo_id,

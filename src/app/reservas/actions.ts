@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import { TARIFAS_MOTO, TARIFAS_BARCO, HORAS_CONSUMIDAS, FUENTES, DURACIONES_MOTO, DURACIONES_BARCO, type BarcoCategoria } from "@/lib/mock-data";
+import { notificarPlataforma } from "@/lib/notificar-plataforma";
 
 function toMins(hora: string): number {
   const [h, m] = (hora ?? "09:00").split(":").map(Number);
@@ -26,12 +27,21 @@ export async function cambiarEstadoReserva(id: number, estado: string) {
     .from("reservas").select("sociedad_id, activo_id, horas_consumidas").eq("id", id).maybeSingle();
   if (reservaError || !reserva) throw new Error("Reserva no encontrada");
 
-  if (perfil.rol !== "master" && perfil.sociedad_id !== reserva.sociedad_id) {
-    throw new Error("Sin permiso para esta reserva");
+  // Solo el master gestiona reservas; los inversores son de solo lectura.
+  if (perfil.rol !== "master") {
+    throw new Error("Solo el administrador puede gestionar reservas.");
   }
 
   const { error: updateError } = await supabase.from("reservas").update({ estado }).eq("id", id);
-  if (updateError) throw new Error(updateError.message);
+  if (updateError) {
+    // El constraint reserva_no_solape (exclusion) atrapa el caso de reactivar a un estado
+    // comprometido (confirmada/en_curso) un horario que ya ocupa otra reserva. Sin esto, el
+    // operario vería el mensaje crudo de Postgres en vez de una explicación legible.
+    if (updateError.code === "23P01" || updateError.code === "23505") {
+      throw new Error("Ese horario ya está ocupado por otra reserva confirmada de este activo.");
+    }
+    throw new Error(updateError.message);
+  }
 
   // Al completar, sumar horas al activo
   if (estado === "completada" && reserva.activo_id && reserva.horas_consumidas) {
@@ -62,8 +72,9 @@ export async function eliminarReserva(id: number) {
     .from("reservas").select("sociedad_id").eq("id", id).maybeSingle();
   if (reservaError || !reserva) throw new Error("Reserva no encontrada");
 
-  if (perfil.rol !== "master" && perfil.sociedad_id !== reserva.sociedad_id) {
-    throw new Error("Sin permiso para esta reserva");
+  // Solo el master gestiona reservas; los inversores son de solo lectura.
+  if (perfil.rol !== "master") {
+    throw new Error("Solo el administrador puede gestionar reservas.");
   }
 
   const { error: delError } = await supabase.from("reservas").delete().eq("id", id);
@@ -113,6 +124,13 @@ export async function crearReserva(data: {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) throw new Error("No autorizado");
+
+  // Solo el master gestiona reservas. Los demás usuarios (inversores) son de solo lectura:
+  // únicamente visualizan los activos de su sociedad, nunca crean ni modifican reservas.
+  const { data: perfil, error: perfilError } = await supabase
+    .from("perfiles").select("rol").eq("id", user.id).maybeSingle();
+  if (perfilError || !perfil) throw new Error("Perfil no encontrado");
+  if (perfil.rol !== "master") throw new Error("Solo el administrador puede crear reservas.");
 
   // Bloqueo por solapamiento horario (no por día completo): el negocio permite varias
   // reservas del mismo activo el mismo día en franjas que no se pisan. Solo cuentan como
@@ -213,8 +231,9 @@ export async function confirmarReservaExterna(id: number) {
 
   if (!reserva) throw new Error("Reserva no encontrada");
   if (reserva.estado !== "pendiente") throw new Error("Solo se pueden confirmar reservas pendientes");
-  if (perfil.rol !== "master" && perfil.sociedad_id !== reserva.sociedad_id) {
-    throw new Error("Sin permiso para esta reserva");
+  // Solo el master gestiona reservas; los inversores son de solo lectura.
+  if (perfil.rol !== "master") {
+    throw new Error("Solo el administrador puede gestionar reservas.");
   }
 
   // No confirmar una reserva externa cuya salida ya ha pasado (hora de España). Las pendientes
@@ -256,9 +275,14 @@ export async function confirmarReservaExterna(id: number) {
   // Datos del activo para precio y email
   const { data: activo } = await supabase
     .from("activos")
-    .select("licencia, capacidad, modelo, matricula")
+    .select("licencia, capacidad, modelo, matricula, estado")
     .eq("id", reserva.activo_id)
     .maybeSingle();
+
+  // Coherencia con el alta manual: no comprometer un activo en mantenimiento/alerta.
+  if (activo && activo.estado !== "ACTIVO") {
+    throw new Error("El activo no está disponible (en mantenimiento o alerta). No se puede confirmar.");
+  }
 
   let ingreso_neto = 0;
   if (activo) {
@@ -319,8 +343,9 @@ export async function rechazarReservaExterna(id: number) {
     .maybeSingle();
 
   if (!reserva) throw new Error("Reserva no encontrada");
-  if (perfil.rol !== "master" && perfil.sociedad_id !== reserva.sociedad_id) {
-    throw new Error("Sin permiso para esta reserva");
+  // Solo el master gestiona reservas; los inversores son de solo lectura.
+  if (perfil.rol !== "master") {
+    throw new Error("Solo el administrador puede gestionar reservas.");
   }
 
   // "rechazada" libera el slot del UNIQUE INDEX — requiere que el constraint de BD incluya este valor
@@ -419,32 +444,5 @@ async function enviarEmailRechazo(reserva: {
         <tr><td style="padding:4px 12px 4px 0"><strong>Duración</strong></td><td>${reserva.duracion}</td></tr>
       </table>
     `,
-  });
-}
-
-async function notificarPlataforma(
-  action: "confirm" | "reject",
-  id_externo: string | null,
-  fuente: string,
-) {
-  const webhookUrl = fuente === "Click&Boat"
-    ? process.env.CLICKANDBOAT_WEBHOOK_URL
-    : process.env.SAMBOAT_WEBHOOK_URL;
-  const apiKey = fuente === "Click&Boat"
-    ? process.env.CLICKANDBOAT_API_KEY
-    : process.env.SAMBOAT_API_KEY;
-
-  if (!webhookUrl) {
-    console.warn(`[${fuente}] Webhook URL no configurada — ${action} omitido`);
-    return;
-  }
-
-  await fetch(webhookUrl, {
-    method:  "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
-    body: JSON.stringify({ action, booking_uid: id_externo }),
   });
 }

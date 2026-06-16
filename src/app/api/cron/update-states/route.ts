@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { notificarPlataforma } from "@/lib/notificar-plataforma";
 
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
@@ -66,23 +67,31 @@ export async function GET(request: Request) {
   // anteriores. Se reutiliza 'cancelada' (ya en el CHECK constraint de la DB).
   const { data: vencidas } = await supabase
     .from("reservas")
-    .select("id, fecha, hora, horas_consumidas")
+    .select("id, fecha, hora, horas_consumidas, fuente, id_externo")
     .eq("estado", "pendiente")
     .lte("fecha", todaySpain);
 
-  const caducadas = (vencidas ?? [])
+  const caducadasObjs = (vencidas ?? [])
     .filter(r => {
       if (r.fecha < todaySpain) return true;            // día anterior → vencida
       const [rH, rM]  = (r.hora ?? "09:00").split(":").map(Number);
       const endMins   = rH * 60 + rM + (r.horas_consumidas ?? 4) * 60;
       return endMins <= nowMins;                          // hoy, pero su franja ya terminó
-    })
-    .map(r => r.id);
+    });
+  const caducadas = caducadasObjs.map(r => r.id);
   if (caducadas.length > 0) {
     await supabase
       .from("reservas")
       .update({ estado: "cancelada", notas: "Caducada automáticamente: pendiente no atendida" })
       .in("id", caducadas);
+
+    // Avisar a la plataforma de origen (Click&Boat / SamBoat) de las externas que caducan,
+    // para que no sigan considerándolas una solicitud viva. Las internas no tienen id_externo.
+    await Promise.allSettled(
+      caducadasObjs
+        .filter(r => r.id_externo)
+        .map(r => notificarPlataforma("reject", r.id_externo, r.fuente ?? "SamBoat")),
+    );
   }
 
   return NextResponse.json({

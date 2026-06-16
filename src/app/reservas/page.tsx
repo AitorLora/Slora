@@ -9,7 +9,7 @@ import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import type { BarcoCategoria } from "@/lib/mock-data";
 import { Clock, CalendarDays, Search, Anchor } from "lucide-react";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
-import { cacheGet, cacheSet, queueAdd, queueGetAll, queueRemove } from "@/lib/offline-db";
+import { cacheGet, cacheSet, queueAdd, queueGetAll, queueRemove, queueCount } from "@/lib/offline-db";
 import { estadoEfectivo } from "@/lib/estado-reserva";
 
 const ESTADO_STYLE: Record<string, { label: string; color: string; bg: string }> = {
@@ -187,19 +187,29 @@ export default function ReservasPage() {
       if (pendientes.length === 0) return;
 
       let synced = 0;
+      const fallos: string[] = [];
       for (const item of pendientes) {
         if (item.type === "crear_reserva") {
           try {
             await crearReserva(item.data as any);
             await queueRemove(item.id);
             synced++;
-          } catch {
-            // Se reintentará la próxima vez que haya conexión
+          } catch (e: any) {
+            // El replay solo corre con conexión, así que un fallo aquí es un rechazo de
+            // negocio (hora ya pasada, slot ocupado…) que NO se resolverá reintentando.
+            // Se saca de la cola para no reintentar en bucle infinito y se avisa al operario.
+            await queueRemove(item.id);
+            const cli = (item.data as any)?.cliente ?? "reserva";
+            fallos.push(`${cli}: ${e?.message ?? "no se pudo sincronizar"}`);
           }
         }
       }
-      setSyncPendiente(0);
+      const restantes = await queueCount();
+      setSyncPendiente(restantes);
       if (synced > 0) cargar(true);
+      if (fallos.length > 0) {
+        setErrorCarga(`No se pudieron sincronizar ${fallos.length} reserva(s) — ${fallos.join(" · ")}`);
+      }
     })();
   }, [online]);
 
@@ -766,8 +776,14 @@ export default function ReservasPage() {
                             <span>▾</span>
                           </button>
                           {menuAbierto && menuAbierto.id === r.id && (
-                            <div className="fixed rounded-lg border overflow-hidden z-50 min-w-[150px]"
-                              style={{ top: menuAbierto.top, left: menuAbierto.left, transform: "translateX(-100%)", background: "var(--surface)", borderColor: "var(--border)", boxShadow: "0 8px 24px rgba(0,0,0,0.12)" }}>
+                            // Hoja inferior (bottom sheet): anclada encima de la barra de navegación,
+                            // así las 4 opciones —incluida "Cancelada", la última— son SIEMPRE accesibles.
+                            // El dropdown anclado por coordenadas dejaba la última opción fuera de pantalla.
+                            <div className="fixed left-0 right-0 z-50 mx-3 rounded-2xl border overflow-hidden"
+                              style={{ bottom: "calc(5rem + env(safe-area-inset-bottom))", background: "var(--surface)", borderColor: "var(--border)", boxShadow: "0 -4px 32px rgba(0,0,0,0.18)" }}>
+                              <p className="px-4 pt-3 pb-1 text-[11px] uppercase tracking-[0.06em] font-medium" style={{ color: "var(--text-3)" }}>
+                                Cambiar estado
+                              </p>
                               {ESTADOS.map(e => {
                                 const activo = e === estadoView;
                                 return (
@@ -784,9 +800,9 @@ export default function ReservasPage() {
                                       setErrorCarga("Error al cambiar el estado.");
                                     }
                                   }}
-                                    className="w-full text-left px-3 py-2.5 text-[13px] flex items-center gap-2 active:bg-[var(--muted)]"
-                                    style={{ color: "var(--foreground)", background: activo ? "var(--muted)" : "transparent", fontWeight: activo ? 600 : 400 }}>
-                                    <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: ESTADO_STYLE[e]?.color }} />
+                                    className="w-full text-left px-4 py-3 text-[14px] flex items-center gap-2.5 active:bg-[var(--muted)] border-t"
+                                    style={{ color: "var(--foreground)", borderColor: "var(--border)", background: activo ? "var(--muted)" : "transparent", fontWeight: activo ? 600 : 400 }}>
+                                    <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: ESTADO_STYLE[e]?.color }} />
                                     {ESTADO_STYLE[e]?.label}
                                     {activo && <span className="ml-auto text-[10px]" style={{ color: "var(--text-3)" }}>actual</span>}
                                   </button>
